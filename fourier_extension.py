@@ -8,8 +8,11 @@ import time
 import warnings
 from typing import Callable, List
 import numpy as np
-from numpy.polynomial.polyutils import RankWarning
+from numpy.exceptions import RankWarning
 from scipy.integrate import IntegrationWarning, quad
+
+class _CandidateFailure(RuntimeError):
+    """A numerical Hermite/integration candidate that cannot be evaluated."""
 
 def _function(function: str) -> Callable[[float], float]:
     functions = {
@@ -34,7 +37,10 @@ def _function(function: str) -> Callable[[float], float]:
     except (SyntaxError, TypeError) as exc:
         raise ValueError(f"invalid function expression: {function!r}") from exc
     def evaluate(value: float) -> float:
-        result = numeric(value)
+        try:
+            result = numeric(value)
+        except (NameError, TypeError, ZeroDivisionError, OverflowError) as exc:
+            raise ValueError(f"could not evaluate {function!r} at x={value}") from exc
         if not np.isscalar(result) or not math.isfinite(float(result)):
             raise ValueError(f"function is not finite at x={value}")
         return float(result)
@@ -48,7 +54,7 @@ def _integrate(function: Callable[[float], float], left: float, right: float,
         value, _ = quad(function, left, right, epsabs=tolerance, epsrel=tolerance,
                         limit=300, points=points)
     if not math.isfinite(value):
-        raise ValueError("quadrature did not converge")
+        raise _CandidateFailure("quadrature produced a non-finite result")
     return float(value)
 
 def _integrate_extension(target, approximation, factor, left, mid, right) -> float:
@@ -118,7 +124,9 @@ def _try_speed(function, lower_bound, upper_bound, degree, speed, debug=False):
     left, mid, right = -period / 4, period / 4, 3 * period / 4
     center = (upper_bound + lower_bound) / 2
     target_base = _function(function)
-    target = lambda value: 0.5 * target_base((value - center) * 2 * (upper_bound - lower_bound) / period)
+    # Map the extension coordinate back to the user's interval.  The center is
+    # added after scaling; subtracting it here shifts non-centered intervals.
+    target = lambda value: 0.5 * target_base(value * 2 * (upper_bound - lower_bound) / period + center)
     approximation = _hermite(target, left, mid, right, speed)
     omega = 2 * math.pi / float(period)
     a0 = _integrate_extension(target, approximation, lambda _: 1.0, left, mid, right) / period
@@ -148,11 +156,24 @@ def calculate_fourier_coefficients(func_str: str, lower_bound: float, upper_boun
     if degree < 0: raise ValueError("degree must be non-negative")
     if lower_bound >= upper_bound: raise ValueError("lower_bound must be smaller than upper_bound")
     function = func_str
+    target_base = _function(function)
+    # Fail early for an invalid or non-finite target instead of treating it as
+    # a bad Hermite candidate later in the search.
+    target_base((lower_bound + upper_bound) / 2.0)
     best = (-1.0, 0, [])
     stagnant = 0
     speed = 1
     while stagnant < 6:
-        bits, coeffs = _try_speed(function, lower_bound, upper_bound, degree, speed, debug)
+        try:
+            bits, coeffs = _try_speed(function, lower_bound, upper_bound, degree, speed, debug)
+        except (OverflowError, FloatingPointError, _CandidateFailure) as exc:
+            stagnant += 1
+            if debug:
+                print(f"[debug] ke={speed}: skipped ({exc})", file=sys.stderr, flush=True)
+            if best[1] == 0 and stagnant >= 8:
+                raise ValueError("no numerically valid Hermite candidate was found") from exc
+            speed += 1
+            continue
         if bits > best[0]:
             best = (bits, speed, coeffs)
             stagnant = 0
