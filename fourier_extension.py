@@ -170,8 +170,6 @@ def calculate_fourier_coefficients(func_str: str, lower_bound: float, upper_boun
             stagnant += 1
             if debug:
                 print(f"[debug] ke={speed}: skipped ({exc})", file=sys.stderr, flush=True)
-            if best[1] == 0 and stagnant >= 8:
-                raise ValueError("no numerically valid Hermite candidate was found") from exc
             speed += 1
             continue
         if bits > best[0]:
@@ -180,6 +178,8 @@ def calculate_fourier_coefficients(func_str: str, lower_bound: float, upper_boun
         else:
             stagnant += 1
         speed += 1
+    if best[1] == 0:
+        raise ValueError("no numerically valid Hermite candidate was found")
     return best[1], best[0], best[2]
 
 if __name__ == "__main__":
